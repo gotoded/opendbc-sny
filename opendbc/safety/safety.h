@@ -33,6 +33,7 @@
 #include "opendbc/safety/modes/body.h"
 #include "opendbc/safety/modes/psa.h"
 #include "opendbc/safety/modes/byd.h"
+#include "opendbc/safety/modes/changan.h"
 #include "opendbc/safety/modes/hyundai_canfd.h"
 
 static bool GET_BIT(const CANPacket_t *msg, uint32_t b) {
@@ -366,6 +367,7 @@ static const safety_hook_config safety_hook_registry[] = {
   {SAFETY_RIVIAN, &rivian_hooks},
   {SAFETY_TESLA, &tesla_hooks},
   {SAFETY_HYUNDAI_CANFD, &hyundai_canfd_hooks},
+  {SAFETY_CHANGAN, &changan_hooks},
 #ifdef ALLOW_DEBUG
   {SAFETY_MG, &mg_hooks},
   {SAFETY_CHRYSLER_CUSW, &chrysler_cusw_hooks},
