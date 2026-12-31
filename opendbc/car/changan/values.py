@@ -44,12 +44,7 @@ class CarControllerParams:
 class ChanganSafetyFlags(IntFlag):
   CHANGAN_Z6_FLAG = 0x1
   CHANGAN_Z6_IDD_FLAG = 0x4
-  IDD_VARIANT = 0x8
   CHANGAN_UNI_T_FLAG = 0x10
-
-
-class ChanganFlags(IntFlag):
-  IDD = 0x2
 
 
 @dataclass

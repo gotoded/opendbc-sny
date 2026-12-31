@@ -64,25 +64,27 @@ class CarController(CarControllerBase):
     self.counter_1ba = int(self.counter_1ba + 1) & 0xF
     self.counter_17e = int(self.counter_17e + 1) & 0xF
 
-    if CC.latActive and not CS.steeringPressed:
-      apply_angle = actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
-      apply_angle = np.clip(apply_angle, -self.max_steering_angle, self.max_steering_angle)
+    if CC.latActive:
+      if not CS.steeringPressed:
+        apply_angle = actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
+        apply_angle = np.clip(apply_angle, -self.max_steering_angle, self.max_steering_angle)
 
-      self.filtered_steering_angle = self.steering_smoothing_factor * self.filtered_steering_angle + (1 - self.steering_smoothing_factor) * apply_angle
-      apply_angle = self.filtered_steering_angle
+        self.filtered_steering_angle = self.steering_smoothing_factor * self.filtered_steering_angle + (1 - self.steering_smoothing_factor) * apply_angle
+        apply_angle = self.filtered_steering_angle
 
-      apply_angle = apply_std_steer_angle_limits(
-        apply_angle, self.last_angle, CS.out.vEgoRaw, CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg, CC.latActive, self.params.ANGLE_LIMITS
-      )
+        apply_angle = apply_std_steer_angle_limits(
+          apply_angle, self.last_angle, CS.out.vEgoRaw, CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg, CC.latActive, self.params.ANGLE_LIMITS
+        )
+      else:
+        apply_angle = self.last_angle
 
-      can_sends.append(changancan.create_1BA_command(self.packer, CS.sigs1ba, apply_angle, 1, self.counter_1ba))
-    else:
-      apply_angle = CS.out.steeringAngleDeg
-      can_sends.append(changancan.create_1BA_command(self.packer, CS.sigs1ba, apply_angle, 0, self.counter_1ba))
+      can_sends.append(changancan.create_1BA_command(self.packer, CS.sigs1ba, apply_angle, 1, self.counter_1ba, is_unit))
+      self.last_angle = apply_angle
+    # 未接管时不发 0x1BA：当前接线拓扑下原车 0x1BA 仍在 bus 0 上以 100Hz 发送，
+    # 再注入一份会让车机在同一 ID 上看到两个发送方、两套滚动计数器，触发
+    # 「车道辅助系统故障」。将来若做物理隔离，必须撤掉此闸门并由 openpilot 转发。
 
-    self.last_angle = apply_angle
-
-    can_sends.append(changancan.create_17E_command(self.packer, CS.sigs17e, CC.longActive, self.counter_17e))
+    can_sends.append(changancan.create_17E_command(self.packer, CS.sigs17e, self.counter_17e))
 
     if self.frame % 2 == 0:
       acctrq = 0 if is_unit else -5000
@@ -159,10 +161,12 @@ class CarController(CarControllerBase):
       accel = int(accel / 0.05) * 0.05
 
       self.counter_244 = int(self.counter_244 + 1) & 0xF
-      if self.CP.carFingerprint == CAR.CHANGAN_Z6_IDD:
-        can_sends.append(changancan.create_244_command_idd(self.packer, CS.sigs244, accel, self.counter_244, CC.longActive, acctrq, CS.out.vEgoRaw))
-      else:
-        can_sends.append(changancan.create_244_command(self.packer, CS.sigs244, accel, self.counter_244, CC.longActive, acctrq, CS.out.vEgoRaw, is_unit))
+      # 未接管时不发 0x244（原车 bus 0 上仍有自己的 0x244），避免双发送方计数器冲突
+      if CC.longActive:
+        if self.CP.carFingerprint == CAR.CHANGAN_Z6_IDD:
+          can_sends.append(changancan.create_244_command_idd(self.packer, CS.sigs244, accel, self.counter_244, CC.longActive, acctrq, CS.out.vEgoRaw))
+        else:
+          can_sends.append(changancan.create_244_command(self.packer, CS.sigs244, accel, self.counter_244, CC.longActive, acctrq, CS.out.vEgoRaw, is_unit))
 
       self.last_apply_accel = accel
       self.last_acctrq = acctrq
@@ -170,8 +174,10 @@ class CarController(CarControllerBase):
     if self.frame % 10 == 0:
       self.counter_307 = int(self.counter_307 + 1) & 0xF
       self.counter_31a = int(self.counter_31a + 1) & 0xF
-      can_sends.append(changancan.create_307_command(self.packer, CS.sigs307, self.counter_307, CS.out.cruiseState.speedCluster * CV.MS_TO_KPH))
-      can_sends.append(changancan.create_31A_command(self.packer, CS.sigs31a, self.counter_31a, CC.longActive, CS.steeringPressed))
+      # 未接管时不发 0x307 / 0x31A（原车 bus 0 上仍有自己的帧）
+      if CC.latActive or CC.longActive:
+        can_sends.append(changancan.create_307_command(self.packer, CS.sigs307, self.counter_307, CS.out.cruiseState.speedCluster * CV.MS_TO_KPH))
+        can_sends.append(changancan.create_31A_command(self.packer, CS.sigs31a, self.counter_31a, CC.longActive, CS.steeringPressed))
 
     new_actuators = actuators.as_builder()
     new_actuators.steeringAngleDeg = float(self.last_angle)

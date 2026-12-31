@@ -251,6 +251,36 @@
     ],
     "package": "Driver Assist Package"
   },
+  "Changan UNI-T 2022": {
+    "platform": "CHANGAN_UNI_T",
+    "make": "Changan",
+    "brand": "changan",
+    "model": "UNI-T",
+    "year": [
+      "2022"
+    ],
+    "package": "All"
+  },
+  "Changan Z6 2022": {
+    "platform": "CHANGAN_Z6",
+    "make": "Changan",
+    "brand": "changan",
+    "model": "Z6",
+    "year": [
+      "2022"
+    ],
+    "package": "All"
+  },
+  "Changan Z6 Idd 2022": {
+    "platform": "CHANGAN_Z6_IDD",
+    "make": "Changan",
+    "brand": "changan",
+    "model": "Z6 Idd",
+    "year": [
+      "2022"
+    ],
+    "package": "All"
+  },
   "Chevrolet Bolt EUV 2022-23": {
     "platform": "CHEVROLET_BOLT_EUV",
     "make": "Chevrolet",

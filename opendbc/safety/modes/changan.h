@@ -10,24 +10,45 @@
 // bus topology: ESC=0 (pt), MRR=1, MPC/cam=2
 // TX messages (openpilot -> car):
 //   0x1BA (GW_1BA) bus 0: EPS angle command (lateral)
-//   0x17E (GW_17E) bus 2: EPS torque sensor relay + lat active flag
+//   0x17E (GW_17E) bus 2: EPS torque sensor relay
 //   0x244 (GW_244) bus 0: ACC longitudinal command
 //   0x307 (GW_307) bus 0: ACC display / set speed relay
 //   0x31A (GW_31A) bus 0: IACC/HWA mode + AEB relay
+//
+// Encoding must match the platform DBC and changancan.py:
+//   UNI-T 2022 (changan_unit_pt.dbc):
+//     GW_1BA.EPS_AngleCmd 23|24@0- (1/1024 deg, offset -6000.5)
+//       raw24 = 0x5DC200 + angle_deg * 1024 (bytes 2..4, big-endian)
+//       safety works in 1/64 deg ticks: (raw24 - 0x5DC200) / 16 = angle_deg * 64
+//     GW_244.ACC_ACCTargetAcceleration 7|16@0- (0.001, -25.6)
+//       raw = (accel + 25.6) * 1000 (bytes 0..1, big-endian)
+//   Z6 / Z6 iDD (changan_pt.dbc):
+//     GW_1BA.EPS_AngleCmd 31|16@0- (0.1 deg, offset 0)
+//       signed 16-bit big-endian in bytes 3..4, 0.1 deg/LSB
+//     GW_244.ACC_ACCTargetAcceleration 7|16@0- (0.001, -25.6)
+//       same 16-bit encoding as UNI-T
 
 // Safety flags (passed in safetyParam)
 #define CHANGAN_Z6_FLAG     0x1U   // Standard Z6 (Veoneer MPC/radar solution)
 #define CHANGAN_Z6_IDD_FLAG 0x4U   // Changan Z6 IDD variant
 #define CHANGAN_UNI_T_FLAG  0x10U  // Changan UNI-T 2022
 
-// Steering limits: EPS_AngleCmd is 0.1 deg/LSB, max 980 deg -> 9800 raw
-#define CHANGAN_STEER_ANGLE_MAX 9800
-// Angle rate limit: 1.4 deg/frame (100Hz) = 14 raw/frame
-#define CHANGAN_STEER_ANGLE_RATE 14
+// UNI-T steering limits: 1/64 deg ticks
+//   absolute limit = vehicle SAS range +/-512 deg (GW_180)
+//   rate limit = 3 deg/frame (300 deg/s) at 100 Hz, ~2x openpilot's 1.4 deg/frame
+#define CHANGAN_UNIT_TICKS_PER_DEG   64
+#define CHANGAN_STEER_ANGLE_MAX_UNIT (512 * CHANGAN_UNIT_TICKS_PER_DEG)  // 32768
+#define CHANGAN_STEER_ANGLE_RATE_UNIT (3 * CHANGAN_UNIT_TICKS_PER_DEG)   // 192
 
-// ACC_ACCTargetAcceleration: 0.05 m/s^2 per LSB
-#define CHANGAN_ACCEL_MAX   40    //  2.0 m/s^2 * 20
-#define CHANGAN_ACCEL_MIN  -70    // -3.5 m/s^2 * 20
+// Z6 / Z6 iDD steering limits: 0.1 deg/LSB, max 980 deg -> 9800 raw,
+// rate 1.4 deg/frame (100 Hz) -> 14 raw/frame
+#define CHANGAN_STEER_ANGLE_MAX_Z6   9800
+#define CHANGAN_STEER_ANGLE_RATE_Z6  14
+
+// ACC_ACCTargetAcceleration raw limits for both DBCs (0.001, -25.6):
+//   +2.0 m/s^2 -> 27600, -3.5 m/s^2 -> 22100
+#define CHANGAN_ACCEL_RAW_MAX 27600
+#define CHANGAN_ACCEL_RAW_MIN 22100
 
 // RX messages
 #define MSG_GW_50    0x050U   // SRS seatbelt
@@ -110,49 +131,50 @@ static bool changan_tx_hook(const CANPacket_t *to_send) {
   // GW_1BA: lateral angle command
   if ((addr == MSG_GW_1BA_TX) && (bus == 0U)) {
     int angle_cmd;
+    int angle_max;
+    int angle_rate;
     if ((flags & CHANGAN_UNI_T_FLAG) != 0U) {
-      // UNI-T 2022 encoding: EPS_AngleCmd lives in byte2-4, Motorola 24-bit big-endian:
-      //   raw24 = (b2<<16)|(b3<<8)|b4 = 0x5DC200 + angle_raw*16
-      //   angle_raw = angle_deg * 10 (0.1 deg/LSB)
+      // UNI-T 2022: 24-bit big-endian angle over bytes 2..4
+      //   raw24 = 0x5DC200 + angle_deg * 1024 -> angle_cmd = angle_deg * 64
       const int raw24 = ((int)to_send->data[2] << 16) | ((int)to_send->data[3] << 8) | (int)to_send->data[4];
       angle_cmd = (raw24 - 0x5DC200) / 16;
+      angle_max = CHANGAN_STEER_ANGLE_MAX_UNIT;
+      angle_rate = CHANGAN_STEER_ANGLE_RATE_UNIT;
     } else {
-      // Z6 / Z6 iDD: EPS_AngleCmd bits [1..14], factor 0.1 deg/LSB, signed
-      const int raw_angle = (int)((((uint32_t)to_send->data[0] >> 1U) | ((uint32_t)to_send->data[1] << 7U)) & 0x3FFFU);
-      angle_cmd = ((raw_angle & 0x2000) != 0) ? (raw_angle - 0x4000) : raw_angle;
+      // Z6 / Z6 iDD: signed 16-bit big-endian over bytes 3..4, 0.1 deg/LSB
+      const int raw_angle = ((int)to_send->data[3] << 8) | (int)to_send->data[4];
+      angle_cmd = ((raw_angle & 0x8000) != 0) ? (raw_angle - 0x10000) : raw_angle;
+      angle_max = CHANGAN_STEER_ANGLE_MAX_Z6;
+      angle_rate = CHANGAN_STEER_ANGLE_RATE_Z6;
     }
-    const uint8_t lat_active = (uint8_t)(to_send->data[0] & 0x1U);
 
-    if (lat_active != 0U) {
-      const int angle_delta = angle_cmd - safety.changan_desired_angle_last;
-      if ((angle_delta > CHANGAN_STEER_ANGLE_RATE) || (angle_delta < -CHANGAN_STEER_ANGLE_RATE)) {
-        tx = false;
-      }
-      if ((angle_cmd > CHANGAN_STEER_ANGLE_MAX) || (angle_cmd < -CHANGAN_STEER_ANGLE_MAX)) {
-        tx = false;
-      }
+    const int angle_delta = angle_cmd - safety.changan_desired_angle_last;
+    if ((angle_delta > angle_rate) || (angle_delta < -angle_rate)) {
+      tx = false;
     }
-    if (tx) {
+    if ((angle_cmd > angle_max) || (angle_cmd < -angle_max)) {
+      tx = false;
+    }
+
+    // Slew the reference toward the command by at most angle_rate per frame,
+    // even when this frame is rejected, so the reference cannot freeze and
+    // permanently reject every later frame.
+    if (angle_delta > angle_rate) {
+      safety.changan_desired_angle_last += angle_rate;
+    } else if (angle_delta < -angle_rate) {
+      safety.changan_desired_angle_last -= angle_rate;
+    } else {
       safety.changan_desired_angle_last = angle_cmd;
     }
   }
 
   // GW_244: longitudinal acceleration command
   if ((addr == MSG_GW_244_TX) && (bus == 0U)) {
-    if ((flags & CHANGAN_UNI_T_FLAG) != 0U) {
-      // UNI-T 2022: ACC_ACCTargetAcceleration = byte0 unsigned 8-bit,
-      //   physical = raw*0.05 - 5.0 (raw 100 = 0 m/s^2)
-      const int accel_raw = (int)to_send->data[0];
-      if ((accel_raw > 140) || (accel_raw < 30)) {
-        tx = false;
-      }
-    } else {
-      // Z6 / Z6 iDD: ACC_ACCTargetAcceleration bits [4..15], factor 0.05 m/s^2, signed 12-bit
-      const int raw_accel_u = (int)((((uint32_t)to_send->data[0] >> 4U) | ((uint32_t)to_send->data[1] << 4U)) & 0xFFFU);
-      const int accel_cmd = ((raw_accel_u & 0x800) != 0) ? (raw_accel_u - 0x1000) : raw_accel_u;
-      if ((accel_cmd > CHANGAN_ACCEL_MAX) || (accel_cmd < CHANGAN_ACCEL_MIN)) {
-        tx = false;
-      }
+    // Both changan_unit_pt.dbc and changan_pt.dbc define
+    // ACC_ACCTargetAcceleration as 7|16@0- (0.001, -25.6), bytes 0..1 big-endian.
+    const int accel_raw = ((int)to_send->data[0] << 8) | (int)to_send->data[1];
+    if ((accel_raw > CHANGAN_ACCEL_RAW_MAX) || (accel_raw < CHANGAN_ACCEL_RAW_MIN)) {
+      tx = false;
     }
   }
 
@@ -179,21 +201,9 @@ static bool changan_fwd_hook(int bus_num, int addr) {
   return block;
 }
 
-static uint32_t changan_get_checksum(const CANPacket_t *msg) {
-  return (uint32_t)msg->data[7];
-}
-
-static uint32_t changan_compute_checksum(const CANPacket_t *msg) {
-  return changan_get_checksum(msg);
-}
-
 static uint8_t changan_get_counter(const CANPacket_t *msg) {
-  return (uint8_t)((msg->data[6] >> 4) & 0xFU);
-}
-
-static bool changan_get_quality_flag_valid(const CANPacket_t *msg) {
-  (void)msg;
-  return true;
+  // DBC rolling counters are bits 51..48 (low nibble of byte 6)
+  return (uint8_t)(msg->data[6] & 0xFU);
 }
 
 const safety_hooks changan_hooks = {
@@ -201,10 +211,7 @@ const safety_hooks changan_hooks = {
   .rx = changan_rx_hook,
   .tx = changan_tx_hook,
   .fwd = changan_fwd_hook,
-  .get_checksum = changan_get_checksum,
-  .compute_checksum = changan_compute_checksum,
   .get_counter = changan_get_counter,
-  .get_quality_flag_valid = changan_get_quality_flag_valid,
 };
 
 #endif  // SAFETY_MODES_CHANGAN_H

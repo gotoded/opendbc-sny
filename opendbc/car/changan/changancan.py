@@ -6,9 +6,10 @@ can_crc = CanCrc()
 def create_244_command(packer, msg: dict, accel, counter, longActive, accTrq, vEgoRaw, is_unit: bool):
   values = msg.copy()
   if is_unit:
-    # UNIT 2022 DBC (changan_unit_pt.dbc): ACC_ACCMode=54|3@0+,
-    # ACC_AccTrqReq=103|16@0+ (Motorola, unsigned).  Keep camera-relayed
-    # ACC_ACCMode; only update accel/counter/torque.
+    # UNI-T 2022 DBC (changan_unit_pt.dbc): ACC_ACCMode=54|3@0+,
+    # ACC_AccTrqReq=103|16@0+ (Motorola, unsigned).  Relay the camera's ACC mode
+    # while openpilot is not driving, and force 3 (active) once longitudinal is
+    # engaged so the vehicle accepts our acceleration requests.
     values.update(
       {
         "ACC_ACCTargetAcceleration": accel,
@@ -18,6 +19,8 @@ def create_244_command(packer, msg: dict, accel, counter, longActive, accTrq, vE
         "ACC_AccTrqReqActive": 1 if longActive and accel >= 0 else 0,
       }
     )
+    if longActive:
+      values["ACC_ACCMode"] = 3
   else:
     # Z6 / Z6 iDD original behavior
     values.update(
@@ -56,36 +59,37 @@ def create_244_command_idd(packer, msg: dict, accel, counter, longActive, accTrq
   return packer.make_can_msg("GW_244", 0, values)
 
 
-def create_1BA_command(packer, msg: dict, angle, latCtrlActive, counter):
-  # Both changan_unit_pt.dbc (UNI-T 2022) and changan_pt.dbc (Z6 / Z6 iDD)
-  # define EPS_AngleCmd as a 16-bit Motorola signal with scale 0.1 deg, so the
-  # same encoding works for all platforms: relay the camera frame verbatim and
-  # only update the angle command, lateral-control flag, rolling counter, then
-  # recompute the CRC-8 (init=0x6C) over bytes 0..6.
+def create_1BA_command(packer, msg: dict, angle, latCtrlActive, counter, is_unit: bool):
+  # The packer rebuilds the frame from DBC signals, so any bit not covered by a
+  # signal is zeroed.  The RAW_* signals in changan_unit_pt.dbc preserve the
+  # rest of the relayed camera frame.
+  #   UNI-T : EPS_AngleCmd 23|24@0- (0.0009765625,-6000.5) -> raw24 = 0x5DC200 + deg*1024
+  #   Z6    : EPS_AngleCmd 31|16@0- (0.1,0)                -> 0.1 deg/LSB
+  # EPS_LatCtrlActive is only defined in the Z6 / Z6 iDD DBC.  For UNI-T the
+  # real bit is unknown (the old byte2 bit0 guess overlaps the 24-bit angle
+  # field), so it must not be packed.
   values = msg.copy()
   values.update(
     {
       "EPS_AngleCmd": angle,
-      "EPS_LatCtrlActive": latCtrlActive,
       "ACC_RollingCounter_1BA": counter,
     }
   )
+  if not is_unit:
+    values["EPS_LatCtrlActive"] = latCtrlActive
   dat = packer.make_can_msg("GW_1BA", 0, values)[1]
 
   values["ACC_CRCCheck_1BA"] = can_crc.crc_calculate_crc8(dat[:7])
   return packer.make_can_msg("GW_1BA", 0, values)
 
 
-def create_17E_command(packer, msg: dict, longActive, counter):
-  # Relay EPS sensor frame (bus 2); bump counter, recompute CRC.
-  # msg comes from CS.sigs17e (DBC-defined signals only).
+def create_17E_command(packer, msg: dict, counter):
+  # Relay the EPS sensor frame to the camera side (bus 2) verbatim: only the
+  # rolling counter is refreshed and the CRC-8 recomputed, so every other
+  # signal (including EPS_MeasuredTorsionBarTorque) keeps the EPS's real value.
+  # msg comes from CS.sigs17e, i.e. the EPS frame received on bus 0.
   values = msg.copy()
-  values.update(
-    {
-      "EPS_MeasuredTorsionBarTorque": msg.get("EPS_MeasuredTorsionBarTorque", 0) + 1 if longActive else msg.get("EPS_MeasuredTorsionBarTorque", 0),
-      "EPS_RollingCounter_17E": counter,
-    }
-  )
+  values["EPS_RollingCounter_17E"] = counter
   dat = packer.make_can_msg("GW_17E", 0, values)[1]
   values["EPS_CRCCheck_17E"] = can_crc.crc_calculate_crc8(dat[:7])
 
